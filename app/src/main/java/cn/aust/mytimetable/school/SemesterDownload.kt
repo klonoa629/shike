@@ -1,8 +1,10 @@
 package cn.aust.mytimetable.school
 
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
 
 data class SemesterDownload(
     val business: BusinessType,
@@ -18,7 +20,7 @@ data class SemesterDownload(
     }
 
     companion object {
-        // At most two weekly requests in flight; never queue an entire semester.
+        // 先收取已完成的周次，慢请求只占用自己的通道，最多同时读取两周。
         fun collectConcurrent(
             business: BusinessType,
             semester: Semester,
@@ -26,31 +28,41 @@ data class SemesterDownload(
             checkActive: () -> Unit = {},
             progress: (Int, Int) -> Unit = { _, _ -> },
         ): SemesterDownload {
-            val pool = Executors.newFixedThreadPool(2)
-            val pending = mutableMapOf<Int, Future<WeekPreview>>()
+            val readers = minOf(2, semester.weekCount)
+            val pool = Executors.newFixedThreadPool(readers)
+            val ready = ExecutorCompletionService<WeekPreview>(pool)
+            val pending = mutableMapOf<Future<WeekPreview>, Int>()
+            val courses = mutableListOf<SchoolCourse>()
+            val completed = mutableSetOf<Int>()
             fun submit(number: Int) {
                 checkActive()
-                pending[number] = pool.submit<WeekPreview> {
+                val task = ready.submit {
                     checkActive()
                     fetch(number).also { checkActive() }
                 }
+                pending[task] = number
             }
             try {
-                for (number in 1..minOf(2, semester.weekCount)) submit(number)
-                return collect(business, semester, fetch = { number ->
-                    val response = try { pending.getValue(number).get() }
+                for (number in 1..readers) submit(number)
+                var next = readers + 1
+                while (pending.isNotEmpty()) {
+                    checkActive()
+                    // 连接等待期间也响应退出登录和系统取消。
+                    val task = ready.poll(250, TimeUnit.MILLISECONDS) ?: continue
+                    val number = pending.remove(task)!!
+                    val response = try { task.get() }
                     catch (e: ExecutionException) { throw (e.cause ?: e) }
                     checkActive()
-                    if (response.business != business || response.semester != semester || response.week != number) {
-                        throw SchoolFailure("学校返回的课表周次有误，请重新同步。")
-                    }
-                    CourseRules.validate(response.courses, semester.range(number))
-                    pending.remove(number)
-                    if (number + 2 <= semester.weekCount) submit(number + 2)
-                    response
-                }, checkActive = checkActive, progress = progress)
+                    validateWeek(response, business, semester, number)
+                    courses.addAll(response.courses)
+                    completed.add(number)
+                    progress(completed.size, semester.weekCount)
+                    if (next <= semester.weekCount) submit(next++)
+                }
+                checkActive()
+                return finish(business, semester, courses, completed)
             } finally {
-                pending.values.forEach { it.cancel(true) }
+                pending.keys.forEach { it.cancel(true) }
                 pool.shutdownNow()
             }
         }
@@ -69,15 +81,24 @@ data class SemesterDownload(
                 progress(week, semester.weekCount)
                 val response = fetch(week)
                 checkActive()
-                if (response.business != business || response.semester != semester || response.week != week) {
-                    throw SchoolFailure("学校返回的课表与所选学期不一致，请重新同步。")
-                }
-                CourseRules.validate(response.courses, semester.range(week))
+                validateWeek(response, business, semester, week)
                 courses.addAll(response.courses)
                 completed.add(week)
             }
-            return SemesterDownload(business, semester,
-                courses.sortedWith(compareBy({ it.date }, { it.start })), completed).also { it.validate() }
+            return finish(business, semester, courses, completed)
+        }
+
+        private fun validateWeek(response: WeekPreview, business: BusinessType, semester: Semester, week: Int) {
+            if (response.business != business || response.semester != semester || response.week != week) {
+                throw SchoolFailure("学校返回的课表与所选学期或周次不一致，请重新同步。")
+            }
+            CourseRules.validate(response.courses, semester.range(week))
+        }
+
+        private fun finish(business: BusinessType, semester: Semester, courses: MutableList<SchoolCourse>,
+            completed: Set<Int>): SemesterDownload {
+            courses.sortWith(compareBy({ it.date }, { it.start }))
+            return SemesterDownload(business, semester, courses, completed).also { it.validate() }
         }
     }
 }

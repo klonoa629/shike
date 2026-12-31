@@ -99,6 +99,94 @@ class SemesterDownloadTest {
         assertEquals((1..20).toSet(), result.completedWeeks)
     }
 
+    @Test fun fastReaderStartsThirdWeekWhileFirstIsBlockedAndResultIsChronological() {
+        val thirdStarted = CountDownLatch(1)
+        val progress = mutableListOf<Int>()
+        val result = SemesterDownload.collectConcurrent(business, semester, fetch = { number ->
+            if (number == 1) assertTrue("第 2 周完成后应立即开始第 3 周", thirdStarted.await(3, TimeUnit.SECONDS))
+            if (number == 3) thirdStarted.countDown()
+            week(number)
+        }, progress = { done, total ->
+            assertEquals(semester.weekCount, total)
+            progress.add(done)
+        })
+        assertEquals((1..20).toList(), progress)
+        assertEquals((1..20).map { semester.range(it).start }, result.courses.map { it.date })
+    }
+
+    @Test fun laterWeekFailureInterruptsBlockedFirstWeekAndKeepsSessionError() {
+        val firstStarted = CountDownLatch(1)
+        val firstStopped = CountDownLatch(1)
+        val calls = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        assertThrows(SchoolSessionExpired::class.java) {
+            SemesterDownload.collectConcurrent(business, semester, fetch = { number ->
+                calls.add(number)
+                if (number == 1) {
+                    try {
+                        firstStarted.countDown()
+                        CountDownLatch(1).await(3, TimeUnit.SECONDS)
+                        error("出现错误后仍在等待第 1 周")
+                    } finally {
+                        firstStopped.countDown()
+                    }
+                }
+                check(firstStarted.await(3, TimeUnit.SECONDS))
+                throw SchoolSessionExpired()
+            })
+        }
+        assertTrue(firstStopped.await(3, TimeUnit.SECONDS))
+        assertEquals(listOf(1, 2), calls.sorted())
+    }
+
+    @Test fun swappedWeeksAreRejectedEvenIfAllWeekNumbersArePresent() {
+        assertThrows(SchoolFailure::class.java) {
+            SemesterDownload.collectConcurrent(business, semester, fetch = { week(if (it <= 2) 3 - it else it) })
+        }
+    }
+
+    @Test fun logoutWhileBothWeeksAreBlockedStopsReadersWithoutWaitingForNetwork() {
+        val started = CountDownLatch(2)
+        val stopped = CountDownLatch(2)
+        val failure = assertThrows(SchoolFailure::class.java) {
+            SemesterDownload.collectConcurrent(business, semester, fetch = {
+                try {
+                    started.countDown()
+                    CountDownLatch(1).await(3, TimeUnit.SECONDS)
+                    error("登录失效后仍在等待响应")
+                } finally { stopped.countDown() }
+            }, checkActive = {
+                if (started.count == 0L) throw SchoolFailure("已退出")
+            })
+        }
+        assertEquals("已退出", failure.message)
+        assertTrue(stopped.await(3, TimeUnit.SECONDS))
+    }
+
+    @Test fun cancelledProgressNeverStartsAnotherWeekOrReturnsPartialData() {
+        val epoch = SessionEpoch()
+        val ticket = epoch.current()
+        val requested = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        assertThrows(SchoolFailure::class.java) {
+            SemesterDownload.collectConcurrent(business, semester, fetch = {
+                requested.add(it)
+                week(it)
+            }, checkActive = { epoch.check(ticket) }, progress = { _, _ -> epoch.invalidate() })
+        }
+        assertTrue(requested.none { it > 2 })
+    }
+
+    @Test fun singlePartialWeekCompletesOnceWithoutStartingAnotherRequest() {
+        val shortTerm = semester.copy(start = semester.start.plusDays(2), end = semester.start.plusDays(4))
+        val calls = mutableListOf<Int>()
+        val result = SemesterDownload.collectConcurrent(business, shortTerm, fetch = {
+            calls.add(it)
+            WeekPreview(business, shortTerm, it, emptyList())
+        })
+        assertEquals(listOf(1), calls)
+        assertEquals(setOf(1), result.completedWeeks)
+        assertTrue(result.courses.isEmpty())
+    }
+
     @Test fun concurrentFailureCancelsOtherReaderWithoutReturningPartialData() {
         val secondStarted = CountDownLatch(1)
         val secondStopped = CountDownLatch(1)

@@ -86,4 +86,38 @@ class SchoolApiTest {
         assertThrows(SchoolFailure::class.java) { api.fullSemester(session, business, history) }
     }
 
+    @Test fun outOfOrderFullSemesterStillChecksAllIntervalsAndFinalCatalog() {
+        val firstWeek = LocalDate.of(2026, 8, 31)
+        val term = Semester("s", "2026 学年 · 第 1 学期", firstWeek, firstWeek.plusDays(139), DayOfWeek.MONDAY)
+        val business = BusinessType("b", "本科")
+        val requested = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val third = java.util.concurrent.CountDownLatch(1)
+        val session = SchoolSession("fixture", "fixture", "0")
+        var checked = false
+        val api = SchoolApi { path, fields, _ ->
+            if (path.endsWith("get-course-tables")) {
+                val start = LocalDate.parse(fields.getValue("start_date"))
+                val number = term.weekAt(start)!!
+                assertEquals(term.range(number).start, start)
+                assertEquals(term.range(number).end.toString(), fields["end_date"])
+                requested.add(number)
+                if (number == 1) assertTrue(third.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                if (number == 3) third.countDown()
+                if (number == 2) JsonParser.parseString("[]") else JsonParser.parseString(
+                    """[{"lesson_id":"a","course_name":"课设","date":"$start","start_time":"08:00","end_time":"09:00","teachers":[{"name":"甲"}]}]""")
+            } else {
+                assertEquals("/common/get-semester", path)
+                assertEquals((1..20).toList(), requested.sorted())
+                checked = true
+                JsonParser.parseString("""{"cur_semester_id":"s","semesters":[
+                    {"id":"s","year":"2026","name":"1","start_date":"2026-08-31","end_date":"2027-01-17","week_start_day":"1"}
+                ]}""")
+            }
+        }
+        val saved = api.fullSemester(session, business, term)
+        assertTrue(checked)
+        assertEquals((1..20).toSet(), saved.completedWeeks)
+        assertEquals((1..20).filter { it != 2 }.map { term.range(it).start }, saved.courses.map { it.date })
+    }
+
 }
