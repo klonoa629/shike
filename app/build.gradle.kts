@@ -13,8 +13,8 @@ android {
         applicationId = "cn.aust.mytimetable"
         minSdk = 26
         targetSdk = 37
-        versionCode = 21
-        versionName = "1.0.3"
+        versionCode = 22
+        versionName = "1.0.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -37,7 +37,9 @@ android {
         }
         release {
             isDebuggable = false
-            isMinifyEnabled = false
+            optimization {
+                enable = true
+            }
             signingConfig = signingConfigs.getByName("localRelease")
         }
     }

@@ -39,6 +39,8 @@ pwsh -NoProfile -File ./scripts/build-release.ps1 -InitializeSigning -Online `
 
 已有签名后移除 `-InitializeSigning`。脚本执行 Release 构建、Release 单元测试、Lint 和 APK 签名验证，输出 `app/build/outputs/apk/release/app-release.apk`。
 
+正式版启用 R8 压缩，兼容规则在 `app/src/release/keepRules/timetable.keep`。备份使用 Gson 读取旧字段名，WorkManager 按类名恢复已有任务。修改相关类型后，请用压缩后的 APK 验证旧备份预览、导出回读和覆盖升级。保留对应构建的 `app/build/outputs/mapping/release/mapping.txt` 供本地还原崩溃堆栈。
+
 签名密钥位于 `.signing/`，密码使用 Windows DPAPI 保护，只在构建进程中解密使用。此辅助脚本仅适用于 Windows；其他平台需要自行配置 `SHIKE_KEYSTORE_FILE` 和 `SHIKE_STORE_PASSWORD` 环境变量，密钥别名为 `shike`。
 
 签名文件不要提交源码或上传 Release。密码保护依赖当前 Windows 用户，应将密钥和可恢复的密码分别备份；以后更新必须继续使用同一签名。
