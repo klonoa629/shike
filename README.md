@@ -19,7 +19,7 @@
 - **教务同步**：整学期导入、手动与到期自动同步，调课冲突确认后合并，失败保留原有数据。
 - **离线与历史学期**：已保存课表可离线查看，旧学期独立保留。
 - **本地备份**：导出课程与个人修改，恢复前预览并确认。
-- **简洁外观**：白天、黑夜、跟随系统三种模式。
+- **简洁外观**：同名课程保持同色，支持白天、黑夜和跟随系统三种模式。
 
 ## 开始使用
 
@@ -41,7 +41,7 @@
 
 需先配置 `JAVA_HOME` 和 `ANDROID_HOME`；Linux / macOS 可用 `bash ./gradlew` 替代，尚未做完整平台验证。调试 APK 输出至 `app/build/outputs/apk/debug/`。
 
-技术栈：Kotlin · Jetpack Compose · Room · WorkManager。1.0.1 已通过 Debug / Release 各 55 项单元测试及 26 项真机数据库测试，主要验证机型为 Redmi K90。
+技术栈为 Kotlin、Jetpack Compose、Room 和 WorkManager。1.0.2 已通过 Debug 和 Release 各 59 项单元测试，并在 Redmi K90 上验证了同名课程配色和重启后的颜色保留。
 
 提交和 PR 自动运行构建、单元测试与 Lint；在 [Actions](https://github.com/Klonoa629/shike/actions) 下载调试 APK 和检查报告。正式版仍从 Releases 下载。
 
