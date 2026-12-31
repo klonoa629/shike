@@ -18,13 +18,13 @@ class SyncReviewPageTest {
     private val course = SchoolCourse("lesson", "课程设计", day, LocalTime.of(8, 0), LocalTime.of(9, 0),
         listOf("教师"), listOf("101"))
     private val edit = SyncLocal("edit", course.copy(localId = "edit", notes = "带电脑"), false)
-    private val backup = TimetableBackup(1, "test", emptyList(), emptyList(), emptyList())
+    private val baseline = SyncBaseline("test", emptyList(), emptyList(), emptyList())
     private var saved: SyncChoices? = null
     private var cancelled = false
 
     private fun show(conflicts: List<SyncConflict> = emptyList(), warning: RemovalWarning? = null) {
         val download = SemesterDownload(BusinessType("b", "测试"), semester, conflicts.flatMap { it.school }, setOf(1))
-        val review = SyncReview(download, backup, conflicts, warning)
+        val review = SyncReview(download, baseline, conflicts, warning)
         compose.setContent {
             TimetableTheme {
                 SyncReviewPage(review, false, { cancelled = true }, { saved = it })

@@ -36,9 +36,17 @@ data class RemovalWarning(val before: Int, val after: Int, val removed: Map<Stri
     val count: Int get() = removed.values.sum()
 }
 
+// 保留所有学期的归属和版本信息，只对本次同步的课次与个人修改做逐条核对。
+data class SyncBaseline(
+    val currentKey: String?,
+    val snapshots: List<SnapshotRow>,
+    val courses: List<CourseRow>,
+    val changes: List<LocalChangeRow>,
+)
+
 data class SyncReview(
     val download: SemesterDownload,
-    val baseline: TimetableBackup,
+    val baseline: SyncBaseline,
     val conflicts: List<SyncConflict>,
     val warning: RemovalWarning?,
 )
@@ -54,7 +62,7 @@ data class SyncChoices(
         }
 }
 
-class SyncReviewRequired : SchoolFailure("教务课表有变动，原课表已保留。请点同步核对。")
+class SyncReviewRequired(val review: SyncReview) : SchoolFailure("教务课表有变动，原课表已保留。请点同步核对。")
 class TimetableOwnerMismatch : SchoolFailure("本机已保存其他账号的课表，请使用原学号登录。")
 
 internal data class SyncPlan(
@@ -66,7 +74,7 @@ internal data class SyncPlan(
 }
 
 // 同一教学任务的课次只换了日期时，按次数比较可避免把调课误判为大批删课。
-private fun removalWarning(old: Collection<SchoolCourse>, fresh: Collection<SchoolCourse>): RemovalWarning? {
+internal fun removalWarning(old: Collection<SchoolCourse>, fresh: Collection<SchoolCourse>): RemovalWarning? {
     if (old.isEmpty()) return null
     val counts = fresh.groupingBy { it.lessonId }.eachCount()
     val removed = mutableMapOf<String, Int>()

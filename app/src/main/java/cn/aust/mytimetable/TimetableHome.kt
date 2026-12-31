@@ -49,9 +49,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.edit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import cn.aust.mytimetable.school.SchoolCourse
 import cn.aust.mytimetable.school.SchoolViewModel
 import cn.aust.mytimetable.school.WeekPreview
+import java.time.Duration
+import java.time.LocalDate
 import java.time.ZonedDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -110,7 +115,7 @@ private fun SignedInTimetable(model: SchoolViewModel, mode: String, changeMode: 
     var editing by remember { mutableStateOf(false) }
     var editCourse by remember { mutableStateOf<SchoolCourse?>(null) }
     var detail by remember { mutableStateOf<SchoolCourse?>(null) }
-    var now by remember { mutableStateOf(ZonedDateTime.now(ZoneId.of("Asia/Shanghai"))) }
+    val today = rememberToday()
     val state = model.state
     val semester = state.stored?.download?.semester
     val courseColors = rememberCourseColors(state.stored?.effectiveCourses.orEmpty())
@@ -130,7 +135,6 @@ private fun SignedInTimetable(model: SchoolViewModel, mode: String, changeMode: 
     LaunchedEffect(pager, semester?.id) {
         snapshotFlow { pager.settledPage }.distinctUntilChanged().collect { model.readWeek(it + 1) }
     }
-    LaunchedEffect(Unit) { while (true) { now = ZonedDateTime.now(ZoneId.of("Asia/Shanghai")); delay(30_000) } }
     LaunchedEffect(state.syncNotice) {
         state.syncNotice?.let { (_, error) ->
             syncResult = (if (error == null) "同步成功" else "同步失败") to error
@@ -200,8 +204,8 @@ private fun SignedInTimetable(model: SchoolViewModel, mode: String, changeMode: 
                                     Modifier.clip(RoundedCornerShape(9.dp)).clickable(enabled = preview != null) { chooseWeek = true }
                                         .padding(vertical = 5.dp, horizontal = 2.dp),
                                     fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                                if (state.viewingCurrent) HeaderButton("本周", enabled = semester?.weekAt(now.toLocalDate()) != null) {
-                                    semester?.weekAt(now.toLocalDate())?.let(goToWeek)
+                                if (state.viewingCurrent) HeaderButton("本周", enabled = semester?.weekAt(today) != null) {
+                                    semester?.weekAt(today)?.let(goToWeek)
                                 }
                                 Spacer(Modifier.weight(1f))
                                 if (state.viewingCurrent) HeaderButton("＋", enabled = semester != null && !state.busy) { editCourse = null; editing = true }
@@ -227,7 +231,7 @@ private fun SignedInTimetable(model: SchoolViewModel, mode: String, changeMode: 
                         } else {
                             HorizontalPager(state = pager, modifier = Modifier.weight(1f), beyondViewportPageCount = 1) { page ->
                                 state.stored?.week(page + 1)?.let {
-                                    WeekTimeline(it, courseColors, now, { detail = it }, { if (!state.busy && state.viewingCurrent) { editCourse = it; editing = true } }, Modifier.fillMaxSize())
+                                    WeekTimeline(it, courseColors, today, { detail = it }, { if (!state.busy && state.viewingCurrent) { editCourse = it; editing = true } }, Modifier.fillMaxSize())
                                 }
                             }
                         }
@@ -377,26 +381,48 @@ private fun LoginPage(model: SchoolViewModel) {
 }
 
 @Composable
+private fun rememberToday(): LocalDate {
+    val zone = remember { ZoneId.of("Asia/Shanghai") }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var today by remember { mutableStateOf(LocalDate.now(zone)) }
+    // 课表只标记日期，回到前台或跨过午夜时才需要刷新。
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                val now = ZonedDateTime.now(zone)
+                today = now.toLocalDate()
+                val midnight = today.plusDays(1).atStartOfDay(zone)
+                delay(Duration.between(now, midnight).toMillis().coerceAtLeast(1))
+            }
+        }
+    }
+    return today
+}
+
+@Composable
 private fun rememberCourseColors(courses: List<SchoolCourse>): Map<String, Int> {
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences("course_colors", Context.MODE_PRIVATE) }
-    val colors = remember(prefs, courses) {
-        courseColorIndices(courses, prefs.all)
-    }
-    LaunchedEffect(prefs, colors) {
+    val (colors, changes) = remember(prefs, courses) {
         val saved = prefs.all
-        val changes = colors.filter { (name, index) -> saved[name] != index }
-        if (changes.isNotEmpty()) {
-            prefs.edit { changes.forEach { (name, index) -> putInt(name, index) } }
-        }
+        val assigned = courseColorIndices(courses, saved)
+        assigned to assigned.filter { (name, index) -> saved[name] != index }
+    }
+    LaunchedEffect(prefs, changes) {
+        if (changes.isNotEmpty()) prefs.edit { changes.forEach { (name, index) -> putInt(name, index) } }
     }
     return colors
 }
 
 @Composable
-private fun WeekTimeline(preview: WeekPreview, courseColors: Map<String, Int>, now: ZonedDateTime,
+private fun WeekTimeline(preview: WeekPreview, courseColors: Map<String, Int>, today: LocalDate,
     onCourse: (SchoolCourse) -> Unit, onEdit: (SchoolCourse) -> Unit, modifier: Modifier) {
-    val first = preview.semester.start.with(TemporalAdjusters.previousOrSame(preview.semester.weekStart)).plusWeeks((preview.week - 1).toLong())
+    val days = remember(preview.semester, preview.week) {
+        val first = preview.semester.start.with(TemporalAdjusters.previousOrSame(preview.semester.weekStart))
+            .plusWeeks((preview.week - 1).toLong())
+        List(7) { first.plusDays(it.toLong()) }
+    }
+    val coursesByDay = remember(preview) { preview.courses.groupBy { it.date } }
     val dark = MaterialTheme.colorScheme.background.luminance() < .5f
     val line = MaterialTheme.colorScheme.onSurface.copy(alpha = .07f)
     val primary = MaterialTheme.colorScheme.primary
@@ -404,17 +430,17 @@ private fun WeekTimeline(preview: WeekPreview, courseColors: Map<String, Int>, n
         Row(Modifier.fillMaxWidth().padding(end = 4.dp)) {
             Spacer(Modifier.width(40.dp))
             repeat(7) { day ->
-                val date = first.plusDays(day.toLong())
+                val date = days[day]
                 Column(Modifier.weight(1f).padding(vertical = 3.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("一二三四五六日"[date.dayOfWeek.value - 1].toString(), fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Box(Modifier.padding(top = 2.dp).size(24.dp).clip(RoundedCornerShape(12.dp)).background(if (date == now.toLocalDate()) primary else Color.Transparent), contentAlignment = Alignment.Center) {
+                    Box(Modifier.padding(top = 2.dp).size(24.dp).clip(RoundedCornerShape(12.dp)).background(if (date == today) primary else Color.Transparent), contentAlignment = Alignment.Center) {
                         Text("${date.dayOfMonth}", fontSize = 10.sp, lineHeight = 10.sp,
                             style = androidx.compose.ui.text.TextStyle(
                                 platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false),
                                 lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
                                     alignment = androidx.compose.ui.text.style.LineHeightStyle.Alignment.Center,
                                     trim = androidx.compose.ui.text.style.LineHeightStyle.Trim.Both)),
-                            color = if (date == now.toLocalDate()) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface)
+                            color = if (date == today) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface)
                     }
                 }
             }
@@ -434,7 +460,7 @@ private fun WeekTimeline(preview: WeekPreview, courseColors: Map<String, Int>, n
                     }
                 }
                 repeat(7) { day ->
-                    val date = first.plusDays(day.toLong())
+                    val date = days[day]
                     Box(Modifier.weight(1f).fillMaxHeight().clipToBounds()) {
                         Canvas(Modifier.fillMaxWidth().offset(y = origin).height(totalHeight)) {
                             repeat(15) { hour ->
@@ -445,7 +471,7 @@ private fun WeekTimeline(preview: WeekPreview, courseColors: Map<String, Int>, n
                             }
                             drawLine(line, Offset.Zero, Offset(0f, size.height))
                         }
-                        preview.courses.filter { it.date == date }.forEach { course ->
+                        coursesByDay[date].orEmpty().forEach { course ->
                             val start = timelineFraction(course.start.toSecondOfDay() / 60 - 480)
                             val end = timelineFraction(course.end.toSecondOfDay() / 60 - 480)
                             val card = coursePalette[courseColors.getValue(course.name.trim())]

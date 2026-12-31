@@ -21,6 +21,7 @@ import cn.aust.mytimetable.data.BackupSummary
 import cn.aust.mytimetable.data.TimetableBackup
 import cn.aust.mytimetable.data.SyncChoices
 import cn.aust.mytimetable.data.SyncReview
+import cn.aust.mytimetable.data.SyncReviewRequired
 import cn.aust.mytimetable.data.TimetableOwnerMismatch
 
 data class SchoolUiState(
@@ -163,7 +164,7 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun syncInitial(ticket: Long, login: SavedLogin, selected: BusinessType? = null, preserveView: Boolean = false) {
+    private fun syncInitial(ticket: Long, login: SavedLogin, selected: BusinessType? = null, preserveView: Boolean = false): Boolean {
         epoch.check(ticket)
         val types = api.businessTypes(login.session)
         publish(ticket) { it.copy(businesses = types) }
@@ -171,24 +172,22 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
             ?: throw SchoolFailure("学校已调整课表类型，请重新选择。") } ?: types.singleOrNull()
         if (business == null) {
             publish(ticket) { it.copy(status = "请选择课表类型。") }
-            return
+            return false
         }
         epoch.check(ticket)
         val semester = api.semester(login.session, business)
         val downloaded = api.fullSemester(login.session, business, semester,
-            checkActive = { epoch.check(ticket) }, progress = { week, total ->
-                publish(ticket) { it.copy(status = "正在同步第 $week / $total 周…") }
+            checkActive = { epoch.check(ticket) }, progress = { done, total ->
+                publish(ticket) { it.copy(status = "已同步 $done / $total 周…") }
             })
-        val review = store.previewSync(login.account, downloaded)
-        if (review != null) {
-            publish(ticket) { it.copy(syncReview = review, status = "请核对调课安排") }
-            return
-        }
-        val stored = epoch.commit(ticket) {
-            store.save(login.account, downloaded, System.currentTimeMillis())
+        val stored = try {
+            epoch.commit(ticket) { store.save(login.account, downloaded, System.currentTimeMillis()) }
+        } catch (e: SyncReviewRequired) {
+            publish(ticket) { it.copy(syncReview = e.review, status = "请核对课表变动") }
+            return false
         }
         val choices = store.semesters()
-        val currentKey = store.currentKey()
+        val currentKey = semesterKey(business.id, semester.id)
         WeeklySync.schedule(getApplication(), stored.successfulAt, ExistingWorkPolicy.REPLACE)
         publish(ticket) { current ->
             val previous = current.preview
@@ -200,6 +199,7 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
                 currentSuccessfulAt = stored.successfulAt, semesters = mergeChoices(current.semesters, choices),
                 status = "同步成功 · ${semester.weekCount} 周，共 ${downloaded.courses.size} 次课，已保存到本机。")
         }
+        return true
     }
 
     fun readWeek(week: Int) {
@@ -253,14 +253,18 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun runTask(status: String, action: (Long) -> Unit) {
+    private fun runTask(status: String, action: (Long) -> Boolean) {
         val ticket = epoch.current()
         state = state.copy(busy = true, error = null, syncNotice = null, status = status)
         worker.execute {
+            var completed = false
             var failure: String? = null
             try {
                 epoch.check(ticket)
-                action(ticket)
+                completed = action(ticket)
+            } catch (e: TimetableOwnerMismatch) {
+                saved = null
+                publish(ticket) { SchoolUiState(initialized = true, busy = false, error = e.message) }
             } catch (e: SchoolFailure) {
                 failure = e.message
                 publish(ticket) { it.copy(error = e.message, status = "本次操作失败，本地课表及上次成功时间不变。") }
@@ -268,12 +272,15 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
                 failure = "本次操作未完成，请重试。原有课表已保留。"
                 publish(ticket) { it.copy(error = "本次操作未完成，请重试。原有课表已保留。", status = "本次操作失败。") }
             } finally {
-                if (epoch.current() == ticket) main.post {
-                    if (epoch.current() == ticket && state.signedIn && state.syncReview == null) {
-                        WeeklySync.result(getApplication(), failure)
+                publish(ticket) { ui ->
+                    if (!ui.signedIn || ui.syncReview != null || (!completed && failure == null)) {
+                        ui.copy(busy = false)
+                    } else {
+                        // 前台已拿到保存结果，通知监听器只需重新读取后台任务产生的新课表。
+                        observedResult = WeeklySync.result(getApplication(), failure)
+                        ui.copy(busy = false, syncNotice = observedResult to failure)
                     }
                 }
-                publish(ticket) { it.copy(busy = false) }
             }
         }
     }

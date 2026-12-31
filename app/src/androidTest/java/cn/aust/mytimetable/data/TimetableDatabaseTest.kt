@@ -327,6 +327,59 @@ class TimetableDatabaseTest {
         assertEquals(before, store.backup("test-account", 1))
     }
 
+    @Test fun reviewingOneTermDoesNotReadCourseListsForOtherTerms() {
+        val courseReads = java.util.concurrent.atomic.AtomicInteger()
+        val isolated = Room.inMemoryDatabaseBuilder(context, TimetableDatabase::class.java)
+            .setQueryCallback({ sql, _ ->
+                if (sql.contains("FROM school_courses", ignoreCase = true)) courseReads.incrementAndGet()
+            }, java.util.concurrent.Executor { it.run() })
+            .build()
+        try {
+            val local = LocalTimetableStore(isolated.timetable())
+            repeat(7) { index ->
+                local.save("test-account", download().copy(semester = semester.copy(id = "term-$index")), 1000)
+            }
+            local.save("test-account", download(), 2000)
+            local.edit(semester, listOf(course.copy(notes = "保留")), course)
+            val before = local.backup("test-account", 1)
+            courseReads.set(0)
+            val review = local.previewSync("test-account", download(emptyList()))!!
+            assertEquals(1, courseReads.getAndSet(0))
+            val blocked = assertThrows(SyncReviewRequired::class.java) {
+                local.save("test-account", download(emptyList()), 2500)
+            }
+            assertEquals(1, courseReads.get())
+            assertEquals(review, blocked.review)
+            assertEquals(before, local.backup("test-account", 1))
+            assertEquals(1, review.conflicts.size)
+            local.recognizeCurrent(semesterKey("test", "term-1"))
+            val changed = local.backup("test-account", 1)
+            assertThrows(SchoolFailure::class.java) {
+                local.resolveSync("test-account", review, SyncChoices(acceptRemovals = true), 3000)
+            }
+            assertEquals(changed, local.backup("test-account", 1))
+        } finally { isolated.close() }
+    }
+
+    @Test fun reviewFromBlockedSaveCanBeConfirmedWithoutOverwritingHistory() {
+        val priorTerm = semester.copy(id = "prior")
+        val prior = store.save("test-account", download().copy(semester = priorTerm), 1000)
+        val priorKey = store.currentKey()!!
+        store.save("test-account", download(), 2000)
+        store.edit(semester, listOf(course.copy(notes = "带实验报告")), course)
+        val next = course.copy(date = course.date.plusWeeks(1), rooms = listOf("新教室"))
+        val before = store.backup("test-account", 1)
+        val review = assertThrows(SyncReviewRequired::class.java) {
+            store.save("test-account", download(listOf(next)), 3000)
+        }.review
+        assertEquals(before, store.backup("test-account", 1))
+        val result = store.resolveSync("test-account", review, SyncChoices(setOf(review.conflicts.single().id)), 3000)
+        assertEquals("带实验报告", result.week(2).courses.single().notes)
+        assertEquals(next.rooms, result.week(2).courses.single().rooms)
+        assertTrue(result.week(1).courses.isEmpty())
+        assertEquals(prior, store.load(priorKey))
+    }
+
     @Test fun conflictResolutionRollsBackAllChangesOnOverlap() {
         store.save("test-account", download(), 1000)
         store.edit(semester, listOf(course.copy(notes = "备注")), course)

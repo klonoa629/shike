@@ -34,8 +34,10 @@ internal object WeeklySync {
         prefs(context).edit().clear().apply()
     }
     fun attempt(context: Context) { prefs(context).edit().putLong("attempt", System.currentTimeMillis()).apply() }
-    fun result(context: Context, error: String?) {
-        prefs(context).edit().putLong("result", System.currentTimeMillis()).putString("error", error).apply()
+    fun result(context: Context, error: String?): Long {
+        val result = System.currentTimeMillis()
+        prefs(context).edit().putLong("result", result).putString("error", error).apply()
+        return result
     }
 }
 
