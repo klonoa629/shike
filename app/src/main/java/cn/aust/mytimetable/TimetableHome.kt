@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.edit
 import cn.aust.mytimetable.school.SchoolCourse
 import cn.aust.mytimetable.school.SchoolViewModel
 import cn.aust.mytimetable.school.WeekPreview
@@ -112,6 +113,7 @@ private fun SignedInTimetable(model: SchoolViewModel, mode: String, changeMode: 
     var now by remember { mutableStateOf(ZonedDateTime.now(ZoneId.of("Asia/Shanghai"))) }
     val state = model.state
     val semester = state.stored?.download?.semester
+    val courseColors = rememberCourseColors(state.stored?.effectiveCourses.orEmpty())
     val exportBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         uri?.let(model::exportBackup)
     }
@@ -225,7 +227,7 @@ private fun SignedInTimetable(model: SchoolViewModel, mode: String, changeMode: 
                         } else {
                             HorizontalPager(state = pager, modifier = Modifier.weight(1f), beyondViewportPageCount = 1) { page ->
                                 state.stored?.week(page + 1)?.let {
-                                    WeekTimeline(it, now, { detail = it }, { if (!state.busy && state.viewingCurrent) { editCourse = it; editing = true } }, Modifier.fillMaxSize())
+                                    WeekTimeline(it, courseColors, now, { detail = it }, { if (!state.busy && state.viewingCurrent) { editCourse = it; editing = true } }, Modifier.fillMaxSize())
                                 }
                             }
                         }
@@ -375,13 +377,29 @@ private fun LoginPage(model: SchoolViewModel) {
 }
 
 @Composable
-private fun WeekTimeline(preview: WeekPreview, now: ZonedDateTime, onCourse: (SchoolCourse) -> Unit, onEdit: (SchoolCourse) -> Unit, modifier: Modifier) {
+private fun rememberCourseColors(courses: List<SchoolCourse>): Map<String, Int> {
+    val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("course_colors", Context.MODE_PRIVATE) }
+    val colors = remember(prefs, courses) {
+        courseColorIndices(courses, prefs.all)
+    }
+    LaunchedEffect(prefs, colors) {
+        val saved = prefs.all
+        val changes = colors.filter { (name, index) -> saved[name] != index }
+        if (changes.isNotEmpty()) {
+            prefs.edit { changes.forEach { (name, index) -> putInt(name, index) } }
+        }
+    }
+    return colors
+}
+
+@Composable
+private fun WeekTimeline(preview: WeekPreview, courseColors: Map<String, Int>, now: ZonedDateTime,
+    onCourse: (SchoolCourse) -> Unit, onEdit: (SchoolCourse) -> Unit, modifier: Modifier) {
     val first = preview.semester.start.with(TemporalAdjusters.previousOrSame(preview.semester.weekStart)).plusWeeks((preview.week - 1).toLong())
     val dark = MaterialTheme.colorScheme.background.luminance() < .5f
     val line = MaterialTheme.colorScheme.onSurface.copy(alpha = .07f)
     val primary = MaterialTheme.colorScheme.primary
-    val lightCards = listOf(0xFFDCEEE2, 0xFFDCEAF8, 0xFFEAE1F5, 0xFFF8E8D7, 0xFFDCEFF0, 0xFFF4E0E5)
-    val darkCards = listOf(0xFF263F35, 0xFF253B52, 0xFF3C304D, 0xFF4B382A, 0xFF233F43, 0xFF4A303A)
     Column(modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().padding(end = 4.dp)) {
             Spacer(Modifier.width(40.dp))
@@ -430,12 +448,13 @@ private fun WeekTimeline(preview: WeekPreview, now: ZonedDateTime, onCourse: (Sc
                         preview.courses.filter { it.date == date }.forEach { course ->
                             val start = timelineFraction(course.start.toSecondOfDay() / 60 - 480)
                             val end = timelineFraction(course.end.toSecondOfDay() / 60 - 480)
-                            val index = Math.floorMod(course.lessonId.hashCode(), lightCards.size)
+                            val card = coursePalette[courseColors.getValue(course.name.trim())]
                             Box(Modifier.offset(y = origin + totalHeight * start).fillMaxWidth().height(totalHeight * (end - start))
                                 .padding(horizontal = 2.dp, vertical = 2.dp).clip(RoundedCornerShape(7.dp))
-                                .background(Color((if (dark) darkCards else lightCards)[index]))
+                                .background(Color(if (dark) card.dark else card.light))
                                 .combinedClickable(onClick = { onCourse(course) }, onLongClickLabel = "编辑这次上课", onLongClick = { onEdit(course) }).padding(horizontal = 3.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
-                                Text(course.name, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center, fontSize = 10.sp,
+                                Text(course.name, modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center, fontSize = 10.sp,
                                     lineHeight = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 4, overflow = TextOverflow.Ellipsis)
                             }
                         }
