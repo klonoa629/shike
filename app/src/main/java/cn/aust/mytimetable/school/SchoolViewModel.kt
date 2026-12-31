@@ -19,7 +19,9 @@ import androidx.room.Room
 import cn.aust.mytimetable.data.BackupCodec
 import cn.aust.mytimetable.data.BackupSummary
 import cn.aust.mytimetable.data.TimetableBackup
+import cn.aust.mytimetable.data.SyncChoices
 import cn.aust.mytimetable.data.SyncReview
+import cn.aust.mytimetable.data.TimetableOwnerMismatch
 
 data class SchoolUiState(
     val initialized: Boolean = false,
@@ -43,6 +45,23 @@ data class SchoolUiState(
     val viewingCurrent: Boolean get() = stored == null || currentKey == semesterKey(stored.download.business.id, stored.download.semester.id)
 }
 
+// 启动和重新登录都先核对归属，避免旧账号的课表短暂出现在登录页或新会话中。
+internal fun LocalTimetableStore.openSession(account: String?, initialWeek: (Semester) -> Int): SchoolUiState {
+    val empty = SchoolUiState(initialized = true, busy = false, status = "登录后可同步整学期课表。")
+    if (account == null) return empty
+    checkOwner(account)
+    return try {
+        val local = load()
+        empty.copy(signedIn = true, stored = local, semesters = semesters(), currentKey = currentKey(),
+            currentSuccessfulAt = local?.successfulAt, preview = local?.week(initialWeek(local.download.semester)),
+            status = if (local == null) "已恢复登录信息，点击同步整学期。" else "已打开本地课表，可离线切换周次。")
+    } catch (_: Exception) {
+        // 归属已核实，保留原账号从备份恢复的入口。
+        val message = "本地课表读取失败，原数据已保留。"
+        empty.copy(signedIn = true, storageProblem = true, error = message, status = message, notice = message)
+    }
+}
+
 class SchoolViewModel(application: Application) : AndroidViewModel(application) {
     var state by mutableStateOf(SchoolUiState())
         private set
@@ -52,7 +71,6 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
     private val api = SchoolApi()
     private val vault = LoginVault(application)
     private val store = LocalTimetableStore(TimetableDatabase.get(application).timetable())
-    // Only the worker accesses credentials. UI state never contains them.
     private var saved: SavedLogin? = null
     private var pendingBackup: TimetableBackup? = null
     private val schedulePrefs = WeeklySync.prefs(application)
@@ -64,41 +82,32 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
     init {
         schedulePrefs.registerOnSharedPreferenceChangeListener(resultListener)
         worker.execute {
-            var local: StoredSemester? = null
-            var storageProblem = false
-            var vaultProblem = false
-            val errors = mutableListOf<String>()
-            try { local = store.load() } catch (_: Exception) {
-                storageProblem = true
-                errors.add("本地课表读取失败，未清空或覆盖数据。")
+            val login = try { vault.load() } catch (_: Exception) {
+                publish(0) { it.copy(initialized = true, busy = false, vaultProblem = true,
+                    error = "无法读取保存的登录信息，请重置登录后重试。") }
+                return@execute
             }
-            try { saved = vault.load() } catch (_: Exception) {
-                vaultProblem = true
-                errors.add("无法读取保存的登录信息，请重置登录后重试。")
+            val restored = try {
+                store.openSession(login?.account, ::initialWeek)
+            } catch (e: TimetableOwnerMismatch) {
+                SchoolUiState(initialized = true, busy = false, error = e.message)
+            } catch (_: Exception) {
+                SchoolUiState(initialized = true, busy = false, storageProblem = true,
+                    error = "无法核对本地课表，请重新打开应用。")
             }
-            val signedIn = saved != null
-            val restored = local
-            val choices = if (!storageProblem) store.semesters() else emptyList()
-            val currentKey = if (!storageProblem) store.currentKey() else null
-            if (signedIn && restored != null) WeeklySync.schedule(application, restored.successfulAt)
-            publish(0) { it.copy(initialized = true, busy = false, signedIn = signedIn, stored = restored,
-                storageProblem = storageProblem, vaultProblem = vaultProblem,
-                semesters = choices, currentKey = currentKey, currentSuccessfulAt = restored?.successfulAt,
-                preview = restored?.week(initialWeek(restored.download.semester)),
-                error = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
-                status = when {
-                    restored != null -> "已打开本地课表，可离线切换周次。"
-                    signedIn -> "已恢复登录信息，点击同步整学期。"
-                    else -> "登录后可同步整学期课表。"
-                }) }
+            if (restored.signedIn) saved = login
+            restored.currentSuccessfulAt?.let { WeeklySync.schedule(application, it) }
+            publish(0) { restored }
         }
     }
 
     fun login(account: String, password: String) {
         if (state.busy || state.signedIn || state.vaultProblem || state.storageProblem) return
         runTask("登录中…") { ticket ->
+            store.checkOwner(account.trim())
             val login = api.login(account.trim(), password) { epoch.check(ticket) }
-            saveLogin(ticket, login)
+            saveLogin(ticket, login, restoreLocal = true)
+            WeeklySync.attempt(getApplication())
             syncInitial(ticket, login)
         }
     }
@@ -107,29 +116,44 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
         if (state.busy || !state.signedIn || state.storageProblem) return
         runTask("使用本机保存的账号登录中…") { ticket ->
             val old = saved ?: throw SchoolFailure("本机没有登录信息。")
+            store.checkOwner(old.account)
+            WeeklySync.attempt(getApplication())
             val login = api.login(old.account, old.password) { epoch.check(ticket) }
             saveLogin(ticket, login)
             syncInitial(ticket, login)
         }
     }
 
-    private fun saveLogin(ticket: Long, login: SavedLogin) {
+    private fun saveLogin(ticket: Long, login: SavedLogin, restoreLocal: Boolean = false) {
+        val local = if (restoreLocal) store.openSession(login.account, ::initialWeek) else {
+            store.checkOwner(login.account)
+            null
+        }
+        if (local?.storageProblem == true) throw SchoolFailure(local.status)
         epoch.commit(ticket) {
             try { vault.save(login) } catch (_: Exception) {
                 throw SchoolFailure("登录成功，但无法保存登录信息，请重试。")
             }
             saved = login
         }
-        publish(ticket) { it.copy(signedIn = true, status = "登录成功，正在读取学期…") }
+        publish(ticket) { ui ->
+            (local ?: ui).copy(signedIn = true, busy = true, status = "登录成功，正在读取学期…")
+        }
+    }
+
+    private fun checkedLogin(): SavedLogin {
+        val login = vault.load() ?: throw SchoolFailure("请先登录。")
+        store.checkOwner(login.account)
+        return login
     }
 
     fun readCurrent(business: BusinessType? = null, automatic: Boolean = false) {
         if (state.busy || !state.signedIn || state.storageProblem) return
         val preferred = business ?: state.stored?.download?.business
         runTask("正在读取学期信息…") { ticket ->
-            val syncBusiness = if (automatic) store.load()?.download?.business else preferred
             WeeklySync.attempt(getApplication())
-            val login = vault.load() ?: throw SchoolFailure("请先登录。")
+            val login = checkedLogin()
+            val syncBusiness = if (automatic) store.load()?.download?.business else preferred
             withSessionRenewal(login, renew = { old ->
                 publish(ticket) { it.copy(status = "登录中…") }
                 val fresh = api.login(old.account, old.password) { epoch.check(ticket) }
@@ -178,7 +202,6 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // Browsing has no network or login dependency, even during sync or after logout.
     fun readWeek(week: Int) {
         val stored = state.stored ?: return
         if (week !in 1..stored.download.semester.weekCount) return
@@ -187,12 +210,13 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
 
     fun editCourses(semester: Semester, courses: List<SchoolCourse>, original: SchoolCourse?,
         delete: Boolean = false, done: (String?) -> Unit) {
-        if (state.busy || state.storageProblem || !state.viewingCurrent) { done("请稍候再试。"); return }
+        if (!state.signedIn || state.busy || state.storageProblem || !state.viewingCurrent) { done("请稍候再试。"); return }
         val ticket = epoch.current()
         state = state.copy(busy = true, error = null, status = "保存中…")
         worker.execute {
             try {
                 val result = epoch.commit(ticket) {
+                    store.checkOwner(saved?.account ?: throw SchoolFailure("请先登录。"))
                     store.edit(semester, courses, original, delete)
                 }
                 main.post {
@@ -217,7 +241,7 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
         pendingBackup = null
         WeeklySync.cancel(getApplication())
         val ticket = epoch.invalidate()
-        state = state.copy(busy = true, signedIn = false, status = "正在退出登录…", error = null, syncNotice = null, businesses = emptyList(), backupPreview = null, syncReview = null)
+        state = SchoolUiState(initialized = true, status = "正在退出登录…", storageProblem = state.storageProblem)
         worker.execute {
             saved = null
             try {
@@ -245,7 +269,9 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
                 publish(ticket) { it.copy(error = "本次操作未完成，请重试。原有课表已保留。", status = "本次操作失败。") }
             } finally {
                 if (epoch.current() == ticket) main.post {
-                    if (epoch.current() == ticket && state.syncReview == null) WeeklySync.result(getApplication(), failure)
+                    if (epoch.current() == ticket && state.signedIn && state.syncReview == null) {
+                        WeeklySync.result(getApplication(), failure)
+                    }
                 }
                 publish(ticket) { it.copy(busy = false) }
             }
@@ -276,7 +302,7 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun refreshBackgroundResult() {
         // Finish an explicit switch/edit first, then refresh its selected semester.
-        if (state.busy || state.syncReview != null) return
+        if (!state.signedIn || state.busy || state.syncReview != null || state.backupPreview != null) return
         val result = schedulePrefs.getLong("result", 0)
         if (result <= observedResult) return
         observedResult = result
@@ -285,19 +311,21 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
         val viewed = state.stored?.takeIf { !state.viewingCurrent }?.download
         worker.execute {
             try {
+                saved = checkedLogin()
                 val current = store.load()
                 val local = viewed?.let { store.load(semesterKey(it.business.id, it.semester.id)) } ?: current
                 val choices = store.semesters()
                 val currentKey = store.currentKey()
-                saved = vault.load()
-                val signedIn = saved != null
                 publish(ticket) { ui ->
                     val week = if (ui.preview?.semester == local?.download?.semester)
                         ui.preview?.week ?: 1 else local?.let { initialWeek(it.download.semester) } ?: 1
-                    ui.copy(stored = local, preview = local?.week(week), signedIn = signedIn,
+                    ui.copy(stored = local, preview = local?.week(week),
                         currentKey = currentKey, currentSuccessfulAt = current?.successfulAt,
                         semesters = mergeChoices(ui.semesters, choices), syncNotice = result to error)
                 }
+            } catch (e: TimetableOwnerMismatch) {
+                saved = null
+                publish(ticket) { SchoolUiState(initialized = true, busy = false, error = e.message) }
             } catch (_: Exception) {
                 publish(ticket) { it.copy(syncNotice = result to "本地课表读取失败，请重新打开应用。") }
             }
@@ -308,7 +336,7 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
         (remote + local).associateBy { it.key }.values.sortedByDescending { it.semester.start }
 
     private fun <T> authenticated(ticket: Long, action: (SavedLogin) -> T): T {
-        val login = vault.load() ?: throw SchoolFailure("请先登录。")
+        val login = checkedLogin()
         return withSessionRenewal(login, renew = { old ->
             publish(ticket) { it.copy(status = "登录中…") }
             val fresh = api.login(old.account, old.password) { epoch.check(ticket) }
@@ -346,6 +374,7 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
         state = state.copy(busy = true, notice = null)
         worker.execute {
             try {
+                store.checkOwner(saved?.account ?: throw SchoolFailure("请先登录。"))
                 var local = store.load(choice.key)
                 var schoolCurrent: String? = null
                 if (local == null) {
@@ -381,21 +410,21 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
         if (!state.busy) state = state.copy(syncReview = null, status = "已保留原有课表")
     }
 
-    fun confirmSyncReview(useSchool: Set<String>) {
+    fun confirmSyncReview(choices: SyncChoices) {
         if (state.busy || !state.signedIn) return
         val review = state.syncReview ?: return
         val ticket = epoch.current()
         state = state.copy(busy = true, notice = null)
         worker.execute {
             try {
-                val account = vault.load()?.account ?: throw SchoolFailure("请先登录。")
-                val stored = epoch.commit(ticket) { store.resolveSync(account, review, useSchool, System.currentTimeMillis()) }
-                val choices = store.semesters()
+                val account = checkedLogin().account
+                val stored = epoch.commit(ticket) { store.resolveSync(account, review, choices, System.currentTimeMillis()) }
+                val semesters = store.semesters()
                 WeeklySync.schedule(getApplication(), stored.successfulAt, ExistingWorkPolicy.REPLACE)
                 publish(ticket) { ui ->
                     val week = if (ui.preview?.semester == stored.download.semester) ui.preview.week else initialWeek(stored.download.semester)
                     ui.copy(syncReview = null, stored = stored, preview = stored.week(week),
-                        semesters = mergeChoices(ui.semesters, choices), currentKey = semesterKey(stored.download.business.id, stored.download.semester.id),
+                        semesters = mergeChoices(ui.semesters, semesters), currentKey = semesterKey(stored.download.business.id, stored.download.semester.id),
                         currentSuccessfulAt = stored.successfulAt, notice = "同步成功", status = "同步成功")
                 }
             } catch (e: Exception) {
@@ -413,8 +442,7 @@ class SchoolViewModel(application: Application) : AndroidViewModel(application) 
         worker.execute {
             try {
                 epoch.check(ticket)
-                val account = vault.load()?.account ?: throw SchoolFailure("请先登录。")
-                action(ticket, account)
+                action(ticket, checkedLogin().account)
             } catch (e: Exception) {
                 publish(ticket) { it.copy(notice = if (e is SchoolFailure) e.message else
                     "无法完成文件操作，请检查文件位置和剩余空间后重试。原有课表已保留。") }

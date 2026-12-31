@@ -33,6 +33,58 @@ class TimetableDatabaseTest {
     }
     @After fun close() { db.close() }
 
+    @Test fun signedOutSessionHidesDataAndSameAccountRecoversItsScheduleOffline() {
+        store.save("test-account", download().copy(semester = semester.copy(id = "previous")), 500)
+        store.save("test-account", download(), 1000)
+        store.edit(semester, listOf(course.copy(notes = "实验报告")), course)
+        val before = store.backup("test-account", 2000)
+
+        val signedOut = store.openSession(null) { error("退出后不应计算课表周次") }
+        assertFalse(signedOut.signedIn)
+        assertNull(signedOut.stored)
+        assertNull(signedOut.preview)
+        assertNull(signedOut.currentKey)
+        assertNull(signedOut.currentSuccessfulAt)
+        assertTrue(signedOut.semesters.isEmpty())
+        assertThrows(TimetableOwnerMismatch::class.java) {
+            store.openSession("another-account") { error("其他账号不应读取课表") }
+        }
+
+        val restored = store.openSession("test-account") { 1 }
+        assertTrue(restored.signedIn)
+        assertFalse(restored.busy)
+        assertEquals(2, restored.semesters.size)
+        assertEquals(before.currentKey, restored.currentKey)
+        assertEquals(1000L, restored.currentSuccessfulAt)
+        assertEquals("实验报告", restored.preview!!.courses.single().notes)
+        assertEquals(before, store.backup("test-account", 2000))
+    }
+
+    @Test fun previousAccountInAnySemesterBlocksSessionBeforeReadingCourses() {
+        store.save("test-account", download(), 1000)
+        val current = db.timetable().snapshot()!!
+        db.timetable().writeSnapshot(current.copy(id = "another-term", ownerKey = "unrelated-owner"))
+        assertThrows(TimetableOwnerMismatch::class.java) {
+            store.openSession("test-account") { error("归属核对必须早于读取课表") }
+        }
+        assertEquals(2, db.timetable().snapshots().size)
+        assertEquals(current, db.timetable().snapshot())
+    }
+
+    @Test fun unreadableSemesterDoesNotExposePartialDataOrReplaceIt() {
+        store.save("test-account", download(), 1000)
+        val invalid = db.timetable().snapshot()!!.copy(occurrenceCount = 2)
+        db.timetable().writeSnapshot(invalid)
+        val restored = store.openSession("test-account") { 1 }
+        assertTrue(restored.signedIn)
+        assertTrue(restored.storageProblem)
+        assertNull(restored.preview)
+        assertNull(restored.stored)
+        assertTrue(restored.semesters.isEmpty())
+        assertEquals(invalid, db.timetable().snapshot())
+        assertEquals(1, db.timetable().courses(invalid.id).size)
+    }
+
     @Test fun backupRestoresAllSemestersNotesAndDeletionRecords() {
         store.save("test-account", download(), 1000)
         store.edit(semester, emptyList(), course, delete = true)
@@ -109,7 +161,9 @@ class TimetableDatabaseTest {
         try {
             db.timetable().replace(before.first.copy(successfulAt = 2000), before.second + before.second)
             fail("重复主键应该失败")
-        } catch (_: android.database.sqlite.SQLiteConstraintException) { }
+        } catch (_: android.database.sqlite.SQLiteConstraintException) {
+            // 主键冲突应回滚上面的删除，继续核对原始记录。
+        }
         assertEquals(before, db.timetable().readSnapshot())
         assertEquals(1000L, store.load()!!.successfulAt)
     }
@@ -132,11 +186,21 @@ class TimetableDatabaseTest {
         assertEquals(listOf(course), store.load()!!.download.courses)
     }
 
-    @Test fun fullySuccessfulEmptySemesterReplacesOldSchoolSnapshot() {
+    @Test fun emptySemesterRequiresExplicitApprovalAndPreservesPersonalCourses() {
         store.save("test-account", download(), 1000)
-        store.save("test-account", download(emptyList()), 2000)
+        val added = manual()
+        store.edit(semester, added)
+        val before = store.backup("test-account", 1)
+        val incoming = download(emptyList())
+        assertThrows(SyncReviewRequired::class.java) { store.save("test-account", incoming, 2000) }
+        val review = store.previewSync("test-account", incoming)!!
+        assertEquals(0, review.warning!!.after)
+        assertThrows(SchoolFailure::class.java) { store.resolveSync("test-account", review, SyncChoices(), 2000) }
+        assertEquals(before, store.backup("test-account", 1))
+        store.resolveSync("test-account", review, SyncChoices(acceptRemovals = true), 2000)
         val restored = store.load()!!
         assertTrue(restored.download.courses.isEmpty())
+        assertEquals(added, restored.effectiveCourses)
         assertEquals(2000L, restored.successfulAt)
         assertEquals(20, restored.download.completedWeeks.size)
     }
@@ -224,7 +288,7 @@ class TimetableDatabaseTest {
         assertEquals(before, store.backup("test-account", 1))
         assertEquals(1, review.conflicts.size)
         assertEquals(changed.courses, review.conflicts.single().school)
-        val saved = store.resolveSync("test-account", review, emptySet(), 2000)
+        val saved = store.resolveSync("test-account", review, SyncChoices(), 2000)
         assertEquals(3, saved.effectiveCourses.size)
         assertTrue(saved.effectiveCourses.any { it.notes == "保留备注" && it.rooms == listOf("实验室") })
         assertFalse(saved.effectiveCourses.any { it.date == course.date.plusDays(1) })
@@ -241,8 +305,14 @@ class TimetableDatabaseTest {
         store.edit(semester, listOf(course.copy(notes = "旧备注")), course)
         val changed = download(listOf(course.copy(date = course.date.plusDays(1), rooms = listOf("新教室"))))
         val review = store.previewSync("test-account", changed)!!
-        val saved = store.resolveSync("test-account", review, review.conflicts.map { it.id }.toSet(), 2000)
-        assertEquals((changed.courses + added).toSet(), saved.effectiveCourses.toSet())
+        val saved = store.resolveSync("test-account", review, SyncChoices(setOf(review.conflicts.single().id)), 2000)
+        val adopted = saved.effectiveCourses.single { !it.manual }
+        assertEquals("旧备注", adopted.notes)
+        assertEquals(changed.courses.single(), adopted.copy(notes = "", localId = null))
+        assertEquals(added, saved.effectiveCourses.filter { it.manual })
+        assertEquals(saved, store.load())
+        assertNull(store.previewSync("test-account", changed))
+        assertEquals(saved.effectiveCourses, store.save("test-account", changed, 3000).effectiveCourses)
     }
 
     @Test fun staleReviewCannotOverwriteLaterEdits() {
@@ -251,7 +321,9 @@ class TimetableDatabaseTest {
         val review = store.previewSync("test-account", download(emptyList()))!!
         store.edit(semester, manual())
         val before = store.backup("test-account", 1)
-        assertThrows(SchoolFailure::class.java) { store.resolveSync("test-account", review, emptySet(), 2000) }
+        assertThrows(SchoolFailure::class.java) {
+            store.resolveSync("test-account", review, SyncChoices(acceptRemovals = true), 2000)
+        }
         assertEquals(before, store.backup("test-account", 1))
     }
 
@@ -262,9 +334,10 @@ class TimetableDatabaseTest {
         val other = course.copy(lessonId = "other", name = "另一门课")
         val review = store.previewSync("test-account", download(listOf(replacement, other)))!!
         val before = store.backup("test-account", 1)
-        assertThrows(SchoolFailure::class.java) { store.resolveSync("test-account", review, emptySet(), 2000) }
+        assertThrows(SchoolFailure::class.java) { store.resolveSync("test-account", review, SyncChoices(), 2000) }
         assertEquals(before, store.backup("test-account", 1))
-        assertEquals(2, store.resolveSync("test-account", review, review.conflicts.map { it.id }.toSet(), 2000).effectiveCourses.size)
+        val choices = SyncChoices(setOf(review.conflicts.single().id))
+        assertEquals(2, store.resolveSync("test-account", review, choices, 2000).effectiveCourses.size)
     }
 
     @Test fun keepingDeletedOccurrenceSuppressesSchoolReplacement() {
@@ -273,7 +346,7 @@ class TimetableDatabaseTest {
         val changed = download(listOf(course.copy(date = course.date.plusDays(1))))
         val review = store.previewSync("test-account", changed)!!
         assertTrue(review.conflicts.single().local.single().deleted)
-        assertTrue(store.resolveSync("test-account", review, emptySet(), 2000).effectiveCourses.isEmpty())
+        assertTrue(store.resolveSync("test-account", review, SyncChoices(), 2000).effectiveCourses.isEmpty())
         assertTrue(store.save("test-account", changed, 3000).effectiveCourses.isEmpty())
     }
 
@@ -282,6 +355,183 @@ class TimetableDatabaseTest {
         store.save("test-account", download(), 1000)
         store.edit(semester, listOf(course.copy(notes = "备注")), course)
         assertNull(store.previewSync("test-account", download()))
+    }
+
+    @Test fun previousBackupKeepsNotesAcrossRoomAndTeacherUpdates() {
+        val old = course.copy(rooms = listOf("原教室"))
+        store.save("test-account", download(listOf(old)), 1000)
+        store.edit(semester, listOf(old.copy(notes = "带电脑")), old)
+        val backup = store.backup("test-account")
+        val legacy = backup.changes.single().copy(payload = """{"lesson":"test","name":"测试课","date":"2026-08-31","start":"08:00","end":"09:00","notes":"带电脑","teachers":["测试教师甲","测试教师乙"],"rooms":["原教室"]}""")
+        store.restore("test-account", backup.copy(changes = listOf(legacy)))
+        val moved = old.copy(rooms = listOf("新教室"), teachers = listOf("新教师"))
+        val incoming = download(listOf(moved))
+        assertNull(store.previewSync("test-account", incoming))
+        val saved = store.save("test-account", incoming, 2000)
+        assertEquals(moved.copy(notes = "带电脑", localId = legacy.id), saved.effectiveCourses.single())
+        val bytes = BackupCodec.encode(store.backup("test-account"))
+        store.restore("test-account", BackupCodec.decode(bytes.inputStream()))
+        assertEquals(saved, store.load())
+        val later = moved.copy(rooms = listOf("第三间教室"))
+        val refreshed = store.save("test-account", download(listOf(later)), 3000)
+        assertEquals(later.copy(notes = "带电脑", localId = legacy.id), refreshed.effectiveCourses.single())
+    }
+
+    @Test fun sameFieldConflictCannotBeBypassedAndBothChoicesRetainNotes() {
+        store.save("test-account", download(), 1000)
+        store.edit(semester, listOf(course.copy(notes = "报告", rooms = listOf("甲"))), course)
+        val original = store.backup("test-account", 1)
+        val remote = course.copy(rooms = listOf("乙"), teachers = listOf("教师丙"))
+        val incoming = download(listOf(remote))
+        for (adopt in listOf(false, true)) {
+            store.restore("test-account", original)
+            assertThrows(SyncReviewRequired::class.java) { store.save("test-account", incoming, 2000) }
+            val review = store.previewSync("test-account", incoming)!!
+            assertEquals(original, store.backup("test-account", 1))
+            val id = review.conflicts.single().id
+            val choice = SyncChoices(if (adopt) setOf(id) else emptySet())
+            val result = store.resolveSync("test-account", review, choice, 2000)
+            val displayed = result.effectiveCourses.single()
+            assertEquals("报告", displayed.notes)
+            assertEquals(listOf(if (adopt) "乙" else "甲"), displayed.rooms)
+            assertEquals(remote.teachers, displayed.teachers)
+            assertEquals(result, store.load())
+            assertNull(store.previewSync("test-account", incoming))
+        }
+    }
+
+    @Test fun resolvingRoomConflictDoesNotChangePrivatelyMovedTimeOrSourceKey() {
+        store.save("test-account", download(), 1000)
+        val mine = course.copy(rooms = listOf("个人教室"), date = course.date.plusDays(1), notes = "分组验收")
+        store.edit(semester, listOf(mine), course)
+        val originalKey = store.backup("test-account").changes.single().originalKey
+        val incoming = download(listOf(course.copy(rooms = listOf("学校新教室"))))
+        val review = store.previewSync("test-account", incoming)!!
+        val choices = SyncChoices(setOf(review.conflicts.single().id))
+        val saved = store.resolveSync("test-account", review, choices, 2000)
+        assertEquals(mine.copy(rooms = listOf("学校新教室")), saved.effectiveCourses.single().copy(localId = null))
+        assertEquals(originalKey, store.backup("test-account").changes.single().originalKey)
+        assertEquals(saved, store.load())
+        assertNull(store.previewSync("test-account", incoming))
+        val again = store.save("test-account", download(listOf(course.copy(rooms = listOf("教室三")))), 3000)
+        assertEquals(mine.copy(rooms = listOf("教室三")), again.effectiveCourses.single().copy(localId = null))
+    }
+
+    @Test fun acceptingNewTimeKeepsIndependentLocationAndRebindsNoteForNextSync() {
+        store.save("test-account", download(), 1000)
+        store.edit(semester, listOf(course.copy(notes = "带设备", rooms = listOf("实验室"))), course)
+        val next = course.copy(date = course.date.plusDays(1))
+        val review = store.previewSync("test-account", download(listOf(next)))!!
+        val choices = SyncChoices(setOf(review.conflicts.single().id))
+        val result = store.resolveSync("test-account", review, choices, 2000)
+        assertEquals(next.copy(notes = "带设备", rooms = listOf("实验室")), result.effectiveCourses.single().copy(localId = null))
+        assertEquals(result, store.load())
+        val updated = next.copy(teachers = listOf("新教师"))
+        val again = store.save("test-account", download(listOf(updated)), 3000)
+        assertEquals(updated.copy(notes = "带设备", rooms = listOf("实验室")), again.effectiveCourses.single().copy(localId = null))
+    }
+
+    @Test fun adoptingUnannotatedSchoolMoveLeavesNoRedundantOverride() {
+        store.save("test-account", download(), 1000)
+        store.edit(semester, listOf(course.copy(rooms = listOf("临时教室"))), course)
+        val incoming = download(listOf(course.copy(date = course.date.plusDays(1), rooms = listOf("正式教室"))))
+        val review = store.previewSync("test-account", incoming)!!
+        val choices = SyncChoices(setOf(review.conflicts.single().id))
+        val saved = store.resolveSync("test-account", review, choices, 2000)
+        assertEquals(incoming.courses, saved.effectiveCourses)
+        assertTrue(store.backup("test-account").changes.isEmpty())
+    }
+
+    @Test fun multipleMovesRequireASelectionForEachNoteAndPersistAcrossSync() {
+        val next = course.copy(date = course.date.plusDays(1))
+        store.save("test-account", download(listOf(course, next)), 1000)
+        store.edit(semester, listOf(course.copy(notes = "第一条")), course)
+        store.edit(semester, listOf(next.copy(notes = "第二条")), next)
+        val before = store.backup("test-account", 1)
+        val incoming = download(listOf(course.copy(date = course.date.plusDays(2)), next.copy(date = next.date.plusDays(2))))
+        val review = store.previewSync("test-account", incoming)!!
+        val conflict = review.conflicts.single()
+        val incomplete = SyncChoices(setOf(conflict.id))
+        assertFalse(incomplete.ready(review))
+        assertThrows(SchoolFailure::class.java) { store.resolveSync("test-account", review, incomplete, 2000) }
+        assertEquals(before, store.backup("test-account", 1))
+        val targets = conflict.local.associate { it.id to if (it.course.date == course.date) 1 else 0 }
+        val choice = incomplete.copy(noteTargets = targets)
+        assertTrue(choice.ready(review))
+        val result = store.resolveSync("test-account", review, choice, 2000)
+        assertEquals(listOf("第二条", "第一条"), result.effectiveCourses.map { it.notes })
+        assertEquals(result.effectiveCourses, store.save("test-account", incoming, 3000).effectiveCourses)
+        assertEquals(2, store.backup("test-account").changes.size)
+    }
+
+    @Test fun removedCourseWithNotesIsPreservedAsManual() {
+        store.save("test-account", download(), 1000)
+        store.edit(semester, listOf(course.copy(notes = "课程设计验收")), course)
+        val incoming = download(emptyList())
+        val review = store.previewSync("test-account", incoming)!!
+        val drop = SyncChoices(setOf(review.conflicts.single().id), acceptRemovals = true)
+        assertFalse(drop.ready(review))
+        assertThrows(SchoolFailure::class.java) { store.resolveSync("test-account", review, drop, 2000) }
+        val kept = store.resolveSync("test-account", review, SyncChoices(acceptRemovals = true), 2000)
+        assertTrue(kept.effectiveCourses.single().manual)
+        assertEquals("课程设计验收", store.save("test-account", incoming, 3000).effectiveCourses.single().notes)
+    }
+
+    @Test fun newEmptyTermNeverClearsPreviousTerms() {
+        store.save("test-account", download(), 1000)
+        store.edit(semester, manual())
+        val before = store.load()
+        val key = store.currentKey()!!
+        val incoming = download(emptyList()).copy(semester = semester.copy(id = "new"))
+        assertNull(store.previewSync("test-account", incoming))
+        assertTrue(store.save("test-account", incoming, 2000).effectiveCourses.isEmpty())
+        assertEquals(before, store.load(key))
+    }
+
+    @Test fun massRemovalBlocksDirectSaveAndStaleConfirmation() {
+        val courses = (0..11).map { course.copy(date = course.date.plusDays(it.toLong())) }
+        store.save("test-account", download(courses), 1000)
+        val incoming = download(courses.drop(3))
+        val review = store.previewSync("test-account", incoming)!!
+        assertEquals(3, review.warning!!.count)
+        assertTrue(review.conflicts.isEmpty())
+        assertThrows(SyncReviewRequired::class.java) { store.save("test-account", incoming, 2000) }
+        assertEquals(1000L, store.load()!!.successfulAt)
+        store.edit(semester, manual())
+        val baseline = store.backup("test-account", 1)
+        assertThrows(SchoolFailure::class.java) {
+            store.resolveSync("test-account", review, SyncChoices(acceptRemovals = true), 2000)
+        }
+        assertEquals(baseline, store.backup("test-account", 1))
+    }
+
+    @Test fun failedMergeRollsBackFieldUpdatesAndAllPersonalData() {
+        store.save("test-account", download(), 1000)
+        store.edit(semester, listOf(course.copy(notes = "带电脑")), course)
+        val extra = manual()
+        store.edit(semester, extra)
+        val before = store.backup("test-account", 1)
+        val overlap = extra.first().copy(lessonId = "other", manual = false, localId = null, notes = "")
+        val incoming = download(listOf(course.copy(rooms = listOf("变更")), overlap))
+        assertThrows(SchoolFailure::class.java) { store.save("test-account", incoming, 2000) }
+        assertEquals(before, store.backup("test-account", 1))
+    }
+
+    @Test fun differentAccountCannotPreviewOrImportItsOwnBackupOverExistingData() {
+        store.checkOwner("test-account")
+        store.save("test-account", download(), 1000)
+        store.edit(semester, manual())
+        val before = store.backup("test-account", 1)
+        val staging = Room.inMemoryDatabaseBuilder(context, TimetableDatabase::class.java).build()
+        try {
+            val other = LocalTimetableStore(staging.timetable())
+            other.save("other", download(), 2000)
+            val foreign = other.backup("other")
+            assertThrows(TimetableOwnerMismatch::class.java) { store.checkOwner("other") }
+            assertThrows(TimetableOwnerMismatch::class.java) { store.previewSync("other", download()) }
+            assertThrows(TimetableOwnerMismatch::class.java) { store.restore("other", foreign) }
+            assertEquals(before, store.backup("test-account", 1))
+        } finally { staging.close() }
     }
 
     @Test fun deletedSchoolOccurrenceStaysDeletedOnSync() {

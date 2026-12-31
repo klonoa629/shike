@@ -18,6 +18,11 @@ data class StoredSemester(val download: SemesterDownload, val successfulAt: Long
 }
 
 class LocalTimetableStore(private val dao: TimetableDao) {
+    fun checkOwner(account: String) {
+        val owner = ownerKey(account)
+        if (account.isBlank() || dao.snapshots().any { it.ownerKey != owner }) throw TimetableOwnerMismatch()
+    }
+
     fun backup(account: String, now: Long = System.currentTimeMillis()): TimetableBackup {
         var result: TimetableBackup? = null
         dao.atomic {
@@ -36,6 +41,7 @@ class LocalTimetableStore(private val dao: TimetableDao) {
         var summary: BackupSummary? = null
         try {
             dao.atomic {
+                checkOwner(account)
                 val rows = backup.snapshots
                 require(rows.size in 1..100 && backup.createdAt > 0)
                 if (rows.any { it.ownerKey != ownerKey(account) })
@@ -72,12 +78,20 @@ class LocalTimetableStore(private val dao: TimetableDao) {
 
     fun save(account: String, download: SemesterDownload, successfulAt: Long, current: Boolean = true): StoredSemester {
         download.validate()
-        require(account.isNotBlank() && successfulAt > 0)
-        val owner = ownerKey(account)
-        val existing = dao.snapshot()
-        if (existing != null && existing.ownerKey != owner) {
-            throw SchoolFailure("这台手机保存的是其他账号的课表，请使用原账号登录。")
+        var result: StoredSemester? = null
+        dao.atomic {
+            val plan = prepare(account, download)
+            // 后台同步也走这个入口，任何需要选择的变动都必须先停在写入前。
+            if (plan.needsReview) throw SyncReviewRequired()
+            applyUpdates(plan, download)
+            result = writeSnapshot(account, download, successfulAt, current)
         }
+        return result!!
+    }
+
+    private fun writeSnapshot(account: String, download: SemesterDownload, successfulAt: Long, current: Boolean): StoredSemester {
+        require(successfulAt > 0)
+        val owner = ownerKey(account)
         val semester = download.semester
         val row = SnapshotRow(id = semesterKey(download.business.id, semester.id), ownerKey = owner, businessId = download.business.id,
             businessName = download.business.name, semesterId = semester.id, semesterLabel = semester.label,
@@ -87,13 +101,9 @@ class LocalTimetableStore(private val dao: TimetableDao) {
             CourseRow(it.lessonId, it.date.toString(), it.start.toSecondOfDay() / 60, it.end.toSecondOfDay() / 60,
                 it.name, encode(it.teachers), encode(it.rooms), row.id)
         }
-        var result: StoredSemester? = null
-        dao.atomic {
-            val effective = merge(download, dao.changes(scope(row)))
-            dao.replace(row, courses, current)
-            result = StoredSemester(download, successfulAt, effective)
-        }
-        return result!!
+        val effective = merge(download, dao.changes(scope(row)))
+        dao.replace(row, courses, current)
+        return StoredSemester(download, successfulAt, effective)
     }
 
     fun load(key: String? = null): StoredSemester? {
@@ -162,45 +172,77 @@ class LocalTimetableStore(private val dao: TimetableDao) {
 
     fun previewSync(account: String, download: SemesterDownload): SyncReview? {
         download.validate()
-        if (dao.snapshotByKey(semesterKey(download.business.id, download.semester.id)) == null) return null
-        val baseline = backup(account, 1)
-        val row = baseline.snapshots.singleOrNull { it.id == semesterKey(download.business.id, download.semester.id) }
-            ?: return null
-        val changes = baseline.changes.filter { it.scope == scope(row) }
-        val newKeys = download.courses.map(::key).toSet()
-        val missing = changes.filter { it.originalKey != null && it.originalKey !in newKeys }
-        if (missing.isEmpty()) return null
-        val oldKeys = load(row.id)!!.download.courses.map(::key).toSet()
-        val groups = missing.groupBy { unpack(it).lessonId }.map { (lesson, edits) ->
-            SyncConflict(lesson, edits.map { SyncLocal(it.id, unpack(it), it.deleted) },
-                download.courses.filter { it.lessonId == lesson && key(it) !in oldKeys })
+        var review: SyncReview? = null
+        dao.atomic {
+            val plan = prepare(account, download)
+            if (plan.needsReview) {
+                review = SyncReview(download, backup(account, 1), plan.conflicts, plan.warning)
+            }
         }
-        return SyncReview(download, baseline, groups)
+        return review
     }
 
-    fun resolveSync(account: String, review: SyncReview, useSchool: Set<String>, now: Long): StoredSemester {
+    private fun prepare(account: String, download: SemesterDownload): SyncPlan {
+        checkOwner(account)
+        val row = dao.snapshotByKey(semesterKey(download.business.id, download.semester.id)) ?: return SyncPlan()
+        val previous = load(row.id)!!.download.courses.associateBy(::key)
+        val edits = dao.changes(scope(row)).filter { it.originalKey != null }.sortedBy { it.id }
+            .associate { it.originalKey!! to SyncLocal(it.id, unpack(it), it.deleted) }
+        return planSync(previous, download.courses.associateBy(::key), edits)
+    }
+
+    private fun applyUpdates(plan: SyncPlan, download: SemesterDownload) {
+        if (plan.updates.isEmpty()) return
+        val row = dao.snapshotByKey(semesterKey(download.business.id, download.semester.id))!!
+        val previous = dao.changes(scope(row)).associateBy { it.id }
+        dao.putChanges(plan.updates.map { previous.getValue(it.id).copy(payload = payload(it.course)) })
+    }
+
+    fun resolveSync(account: String, review: SyncReview, choices: SyncChoices, now: Long): StoredSemester {
         var result: StoredSemester? = null
         dao.atomic {
-            if (backup(account, 1) != review.baseline)
+            val download = review.download
+            download.validate()
+            val plan = prepare(account, download)
+            if (backup(account, 1) != review.baseline || plan.conflicts != review.conflicts || plan.warning != review.warning)
                 throw SchoolFailure("课表已发生变化，请取消后重新同步。原有安排已保留。")
-            require(useSchool.all { id -> review.conflicts.any { it.id == id } })
-            val row = review.baseline.snapshots.single { it.id == semesterKey(review.download.business.id, review.download.semester.id) }
-            review.conflicts.forEach { conflict ->
-                conflict.local.forEach { local ->
-                    val change = review.baseline.changes.single { it.id == local.id }
-                    if (conflict.id in useSchool || local.deleted) dao.removeChange(local.id)
-                    else dao.putChanges(listOf(change.copy(originalKey = null)))
-                }
-                if (conflict.id !in useSchool) {
-                    // The user explicitly chooses the entire displayed group; never guess a one-to-one match.
-                    dao.putChanges(conflict.school.map { course ->
-                        LocalChangeRow(java.util.UUID.randomUUID().toString(), scope(row), key(course), true, payload(course))
-                    })
-                }
+            if (!choices.ready(review)) throw SchoolFailure("请先核对减少的课程和备注去向。")
+            require(choices.useSchool.all { id -> plan.conflicts.any { it.id == id } })
+            val row = review.baseline.snapshots.single { it.id == semesterKey(download.business.id, download.semester.id) }
+            applyUpdates(plan, download)
+            val changes = review.baseline.changes.associateBy { it.id }
+            for (conflict in plan.conflicts) {
+                resolveConflict(scope(row), conflict, choices, changes)
             }
-            result = save(account, review.download, now)
+            result = writeSnapshot(account, download, now, current = true)
         }
         return result!!
+    }
+
+    private fun resolveConflict(scope: String, conflict: SyncConflict, choices: SyncChoices,
+        changes: Map<String, LocalChangeRow>) {
+        val adopt = conflict.id in choices.useSchool
+        if (adopt) {
+            val selected = conflict.acceptingSchool(choices.noteTargets)
+            conflict.local.forEach { dao.removeChange(it.id) }
+            dao.putChanges(selected.mapIndexedNotNull { index, course ->
+                val id = course.localId ?: return@mapIndexedNotNull null
+                val original = conflict.school[index]
+                if (course.copy(localId = null) == original) null
+                else LocalChangeRow(id, scope, key(original), false, payload(course))
+            })
+        } else if (conflict.kind == ConflictKind.DETAILS) {
+            val local = conflict.local.single()
+            dao.putChanges(listOf(changes.getValue(local.id).copy(payload = payload(local.course))))
+        } else {
+            for (local in conflict.local) {
+                if (local.deleted) dao.removeChange(local.id)
+                else dao.putChanges(listOf(changes.getValue(local.id).copy(originalKey = null)))
+            }
+            dao.putChanges(conflict.school.map { course ->
+                LocalChangeRow(java.util.UUID.randomUUID().toString(), scope, key(course), true, payload(course))
+            })
+        }
     }
 
     private fun scope(row: SnapshotRow) = encode(listOf(row.ownerKey, row.businessId, row.semesterId))
@@ -234,8 +276,3 @@ class LocalTimetableStore(private val dao: TimetableDao) {
     private fun ownerKey(account: String) = MessageDigest.getInstance("SHA-256")
         .digest(account.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
 }
-
-// Pending downloads are memory-only. Cancelling a review never writes to the database.
-data class SyncLocal(val id: String, val course: SchoolCourse, val deleted: Boolean)
-data class SyncConflict(val id: String, val local: List<SyncLocal>, val school: List<SchoolCourse>)
-data class SyncReview(val download: SemesterDownload, val baseline: TimetableBackup, val conflicts: List<SyncConflict>)

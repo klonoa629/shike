@@ -3,7 +3,9 @@ package cn.aust.mytimetable.school
 import android.content.Context
 import androidx.work.*
 import cn.aust.mytimetable.data.LocalTimetableStore
+import cn.aust.mytimetable.data.SyncReviewRequired
 import cn.aust.mytimetable.data.TimetableDatabase
+import cn.aust.mytimetable.data.TimetableOwnerMismatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -52,6 +54,7 @@ class WeeklySyncWorker(context: Context, parameters: WorkerParameters) : Worker(
                     val vault = LoginVault(applicationContext)
                     val login = vault.load() ?: return@submit Result.success()
                     val store = LocalTimetableStore(TimetableDatabase.get(applicationContext).timetable())
+                    store.checkOwner(login.account)
                     val local = store.load() ?: return@submit Result.success()
                     // Recheck after waiting for the shared queue: a manual attempt or restore may have run first.
                     if (!SyncTiming.due(local.successfulAt, WeeklySync.prefs(applicationContext).getLong("attempt", 0),
@@ -82,7 +85,8 @@ class WeeklySyncWorker(context: Context, parameters: WorkerParameters) : Worker(
                     if (isStopped || SchoolWorkQueue.accountEpoch.current() != ticket) Result.success()
                     else {
                         WeeklySync.result(applicationContext, if (e is SchoolFailure) e.message else "自动同步失败，请稍后重试。")
-                        Result.retry()
+                        // 需要本人确认的变动保留到前台处理，重复下载无法代替选择。
+                        if (e is SyncReviewRequired || e is TimetableOwnerMismatch) Result.success() else Result.retry()
                     }
                 }
             }.get()
